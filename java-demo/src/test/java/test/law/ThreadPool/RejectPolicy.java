@@ -6,5 +6,5 @@ package test.law.ThreadPool;
 @FunctionalInterface // 有且仅有一个抽象方法的接口
 public interface RejectPolicy<T> {
 
-    void reject();
+    void reject(BlockingQueue<T> queue, T task);
 }
