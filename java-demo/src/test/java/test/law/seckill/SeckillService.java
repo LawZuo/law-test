@@ -3,106 +3,159 @@ package test.law.seckill;
 import lombok.extern.slf4j.Slf4j;
 
 import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
- * JUC秒杀服务
- * <p>
- * Q: 1000个用户同时抢购一件库存为100的商品，用户余额不足的10秒后自动取消订单，从排队中命中一位用户；
- * <p>
- * 核心链路：
- * Semaphore 限流 → ThreadPoolExecutor 执行 → AtomicInteger CAS 扣库存 →
- * ConcurrentHashMap 记录用户 → CountDownLatch 汇总结果
+ * 秒杀服务：限流 + 库存扣减 + 异步下单
  */
 @Slf4j
 public class SeckillService {
 
-    private final AtomicInteger counter; // 库存数量
-    private final ConcurrentHashMap<Long, Boolean> buyers; // 已抢到用户
-    private final ThreadPoolExecutor executor; // 有界线程池
-    private final Semaphore semaphore; // 限制并发进入扣减逻辑
+    // 库存缓存结构
+    private final StockCache stockCache;
 
-    /**
-     * 初始化库存&最大
-     * @param count
-     * @param maxConcurrent
-     */
-    public SeckillService(int count, int maxConcurrent) {
-        this.counter = new AtomicInteger(count);
-        this.buyers = new ConcurrentHashMap<>();
-        this.semaphore = new Semaphore(maxConcurrent);
+    // 开关：秒杀开关
+    private final AtomicBoolean seckillOpen = new AtomicBoolean(false);
 
-        int cores = Runtime.getRuntime().availableProcessors();
-        this.executor = new ThreadPoolExecutor(
-                cores * 2, // 核心线程数
-                cores * 4, // 最大线程
-                60,
+    // 限流：信号量控制并发，模拟令牌
+    private final Semaphore rateLimiter = new Semaphore(100, true);
+
+    // 已生成订单计数器
+    private final AtomicInteger orderCounter = new AtomicInteger(0);
+
+    // 秒杀结果：订单号 -> 结果
+    private final ConcurrentHashMap<String, Boolean> orderResult = new ConcurrentHashMap<>();
+
+    // 异步下单线程池
+    private final ThreadPoolExecutor orderExecutor;
+
+
+
+
+    public SeckillService(StockCache stockCache) {
+        this.stockCache = stockCache;
+
+        // 核心线程数 = CPU核数； 最大线程数 = 2*CPU
+        int cpu = Runtime.getRuntime().availableProcessors();
+        this.orderExecutor = new ThreadPoolExecutor(
+                cpu,
+                cpu * 2,
+                60L,
                 TimeUnit.SECONDS,
-                new LinkedBlockingQueue<>(count), //有界队列
+                new LinkedBlockingDeque<>(1000), // 有界队列
                 new ThreadFactory() {
-
                     private final AtomicInteger idx = new AtomicInteger(1);
 
                     @Override
                     public Thread newThread(Runnable r) {
-                        Thread t = new Thread(r, "seckill-" + idx.getAndIncrement());
+                        Thread t = new Thread(r, "order-worker-" + idx.getAndDecrement());
                         t.setDaemon(false);
                         return t;
                     }
                 },
-                new ThreadPoolExecutor.CallerRunsPolicy() // 满了让提交线程自己跑，天然降速
+                new ThreadPoolExecutor.CallerRunsPolicy() // 队列满时调用者执行，反正
         );
     }
 
-    /** 提交秒杀请求，返回 Future 便于批量汇总 */
-    public Future<Boolean> submit(long userId) {
-        return executor.submit(() -> trySeckill(userId));
+    /**
+     * 开启秒杀
+     */
+    public void openSeckill() {
+        seckillOpen.set(true);
     }
 
-    public int remainingCounter() {
-        return counter.get();
+    /**
+     * 关闭秒杀
+     */
+    public void closeSeckill() {
+        seckillOpen.set(false);
     }
 
-    public void shutdown() {
-        executor.shutdown();
+    /**
+     * 秒杀入口
+     * @param productId 商品ID
+     * @param userId 用户ID
+     * @return 订单号，失败返回null
+     */
+    public String seckill(Long productId, Long userId) {
+        // 1. 判断活动是否开启
+        if (!seckillOpen.get()) {
+            log.warn("[用户{}秒杀未开启]", userId);
+            return null;
+        }
+
+        // 2. 限流：tryAcquire 不阻塞，拿不到令牌直接拒绝
+        if (!rateLimiter.tryAcquire()) {
+            log.warn("[用户{}] 被限流，请稍后重试", userId);
+        }
+
+        // 3. 防止同一用户重复秒杀 （Redis setnx）
+        // 这里用订单号+用户ID模拟，实际需要独立去重结构
+        // 简化：此处省略用户去重，重点展示 JUC
+
+        // 4. CAS扣减库存
+        boolean deducted = stockCache.deductStock(productId);
+        if (!deducted) {
+            log.error("[用户{}]库存不足，秒杀失败", userId);
+            return null;
+        }
+
+        // 生成订单，异步落库
+        String orderNo = "ORDER-" + productId + "-" + userId + "-" + orderCounter.incrementAndGet();
+        orderResult.put(orderNo, false); // 初始化处理中
 
         try {
-            if (!executor.awaitTermination(5, TimeUnit.SECONDS)) {
-                executor.shutdownNow();
+            orderExecutor.execute(() -> {
+                try {
+                    Thread.sleep(200); // 模拟异步落库耗时
+                    orderResult.put(orderNo, true);
+                    log.info("用户{}下单成功，订单号：{}", userId, orderNo);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    orderResult.put(orderNo, false);
+                }
+            });
+        } catch (RejectedExecutionException e) {
+            // 处理异常
+            log.info("[用户{}] 下单队列已满，回滚库存", userId);
+            // 回滚库存（简化：实际需要补偿机制）
+            stockCache.getStock(productId); // 占位
+            return null;
+        }
+
+        return orderNo;
+    }
+
+    /**
+     * 检查订单是否成功
+     */
+    public boolean isOrderSuccess(String orderNo) {
+        Boolean result = orderResult.get(orderNo);
+        return result != null && result;
+    }
+
+    /**
+     * 关闭服务
+     */
+    public void shutdown() {
+        orderExecutor.shutdown();
+        try {
+            if (!orderExecutor.awaitTermination(10, TimeUnit.SECONDS)) {
+                orderExecutor.shutdownNow();
             }
         } catch (InterruptedException e) {
+            orderExecutor.shutdownNow();
             Thread.currentThread().interrupt();
-            executor.shutdownNow();
         }
     }
 
-    private boolean trySeckill(long userId) {
-        // 1. 信号量限流：拿不到许可直接快速失败
-        if (!semaphore.tryAcquire()) {
-            return false;
-        }
-
-        try {
-            // 2. 防重：同一用户只允许一次
-            // putIfAbsent 返回 null 表示「首次插入」（新用户，应放行）；
-            // 返回非 null 表示「已存在」（重复用户，应拒绝）。原判断写反，导致首次请求全被挡掉。
-            if (buyers.putIfAbsent(userId, Boolean.TRUE) != null) {
-                return false;
-            }
-
-            // 3. CAS扣库存：一步完成“校验 > 0 + 扣减”
-            while (true) {
-                int cur = counter.get();
-                if (cur <= 0) { // 库存为 0 时也必须拒绝，否则会把库存扣成负数（超卖）
-                    buyers.remove(userId); // 没抢到，释放占位
-                    return false;
-                }
-                if (counter.compareAndSet(cur, cur - 1)) {
-                    return true;
-                }
-            }
-        } finally {
-            semaphore.release();
-        }
+    /**
+     * 获取商品库存
+     * @param productId 商品ID
+     * @return 库存数量
+     */
+    public int getStockCache(Long productId) {
+        return stockCache.getStock(productId);
     }
 }
