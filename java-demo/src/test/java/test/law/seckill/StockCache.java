@@ -22,7 +22,7 @@ public class StockCache {
      */
     public void initStock(Long productId, int stock) {
         stockMap.put(productId, new AtomicInteger(stock));
-        soldMap.put(productId, new AtomicInteger(stock));
+        soldMap.put(productId, new AtomicInteger(0));
     }
 
     /**
@@ -36,13 +36,12 @@ public class StockCache {
         AtomicInteger stock = stockMap.get(productId);
         if (stock == null) return false;
 
-
         while (true) {
             int current = stock.get(); // 获取当前库存
-            if (current < 0) return false; // 库存不足
+            if (current <= 0) return false; // 库存不足
             // CAS自旋扣减
             if (stock.compareAndSet(current, current - 1)) {
-                stockMap.get(productId).incrementAndGet();
+                soldMap.get(productId).incrementAndGet();
                 return true;
             }
             // CAS失败则重试

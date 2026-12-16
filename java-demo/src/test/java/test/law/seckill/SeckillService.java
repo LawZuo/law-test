@@ -19,7 +19,7 @@ public class SeckillService {
     private final AtomicBoolean seckillOpen = new AtomicBoolean(false);
 
     // 限流：信号量控制并发，模拟令牌
-    private final Semaphore rateLimiter = new Semaphore(100, true);
+    private final Semaphore rateLimiter = new Semaphore(500, true);
 
     // 已生成订单计数器
     private final AtomicInteger orderCounter = new AtomicInteger(0);
@@ -30,11 +30,12 @@ public class SeckillService {
     // 异步下单线程池
     private final ThreadPoolExecutor orderExecutor;
 
+    // 用户去重
+    private final UserDedupCache userDedupCache;
 
-
-
-    public SeckillService(StockCache stockCache) {
+    public SeckillService(StockCache stockCache, UserDedupCache userDedupCache) {
         this.stockCache = stockCache;
+        this.userDedupCache = userDedupCache;
 
         // 核心线程数 = CPU核数； 最大线程数 = 2*CPU
         int cpu = Runtime.getRuntime().availableProcessors();
@@ -88,15 +89,20 @@ public class SeckillService {
         // 2. 限流：tryAcquire 不阻塞，拿不到令牌直接拒绝
         if (!rateLimiter.tryAcquire()) {
             log.warn("[用户{}] 被限流，请稍后重试", userId);
+            return null;
         }
 
-        // 3. 防止同一用户重复秒杀 （Redis setnx）
-        // 这里用订单号+用户ID模拟，实际需要独立去重结构
-        // 简化：此处省略用户去重，重点展示 JUC
+        // 3. 去重：防止同一用户重复秒杀
+        if (!userDedupCache.tryLock(userId, productId)) {
+            log.warn("[用户{}] 重复秒杀，已拦截", userId);
+            return null;
+        }
 
         // 4. CAS扣减库存
         boolean deducted = stockCache.deductStock(productId);
         if (!deducted) {
+            // 库存不足，释放去重占位，允许用户后续重试
+            userDedupCache.release(userId, productId);
             log.error("[用户{}]库存不足，秒杀失败", userId);
             return null;
         }
@@ -114,6 +120,8 @@ public class SeckillService {
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
                     orderResult.put(orderNo, false);
+                    // 下单异常：回滚库存，释放占位
+                    userDedupCache.release(userId, productId);
                 }
             });
         } catch (RejectedExecutionException e) {
@@ -140,6 +148,7 @@ public class SeckillService {
      */
     public void shutdown() {
         orderExecutor.shutdown();
+        userDedupCache.shutdown();
         try {
             if (!orderExecutor.awaitTermination(10, TimeUnit.SECONDS)) {
                 orderExecutor.shutdownNow();
